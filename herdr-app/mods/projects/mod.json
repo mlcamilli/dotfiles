@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "Projects",
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 560, "height": 360 },
+  "palette": [{ "title": "Projects", "command": "mod.open", "args": { "name": "projects" }, "words": "herdr-plus workspace open project" }]
+}

@@ -1,0 +1,46 @@
+Third-party notices for herdr-app/
+==================================
+
+Unless noted here, the files under herdr-app/ are original to this repo.
+mods/reviewer/ is a separate vendored project with its own LICENSE (MIT) and
+THIRD-PARTY-NOTICES; see those files.
+
+
+1. Herdr desktop app (Apache License 2.0)
+-----------------------------------------
+
+The files below are copied from, or modified versions of, files that ship
+with the Herdr desktop app (https://herdr.dev). Herdr is licensed under the
+Apache License, Version 2.0; a copy is in LICENSE-APACHE next to this file.
+These files remain under the Apache License 2.0.
+
+Modified (changes described in each file's header comment):
+
+  - mods/goto/main.js        from mods/picker/main.js. Adds vim-style
+                             normal/insert modes and key bindings.
+  - mods/goto/mod.json       from mods/picker/mod.json. Title changed.
+  - mods/sheet-tabs-plus/main.js
+                             from mods/sheet-tabs/main.js. Adds herdr-plus
+                             project awareness ("+" adds a project tab).
+  - mods/sheet-tabs-plus/mod.json
+                             from mods/sheet-tabs/mod.json. Title changed.
+  - layouts/main-reviewer.json
+                             from the "main" layout (version 0.1.20, per
+                             its "cloned_from" field). The
+                             Changes panel is swapped for the reviewer mod,
+                             the panel width cap is raised, feed panels are
+                             added, and theme/font are set.
+
+Unmodified copies:
+
+  - mods/sheet-tabs-plus/sidebar.js
+  - mods/sheet-tabs-plus/preview.svg
+  - mods/sheet-tabs-plus/foot-left.svg
+  - mods/sheet-tabs-plus/foot-right.svg
+
+
+2. Dracula theme (MIT License)
+------------------------------
+
+themes/dracula.json uses the Dracula color palette
+(https://draculatheme.com), Copyright (c) 2016 Dracula Theme, MIT License.

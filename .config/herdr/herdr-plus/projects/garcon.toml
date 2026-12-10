@@ -1,0 +1,23 @@
+# herdr-plus project — pick it from the Projects browser (prefix+Up) or
+# `herdr-plus open garcon`. Creates a workspace rooted at working_dir.
+name = "garcon"
+description = "garcon"
+working_dir = "~/dev/garcon"
+
+[[tabs]]
+name = "garcon"
+
+[[tabs.panes]]
+label = "editor"
+command = "nvim"
+
+[[tabs.panes]]
+label = "claude"
+command = "zsh -ic claude"
+split = "right"
+ratio = 0.5
+
+[[tabs.panes]]
+label = "shell"
+split = "down"
+ratio = 0.5

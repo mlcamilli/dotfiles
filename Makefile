@@ -9,6 +9,7 @@ light: packages zsh nvim ripgrep link precommit
 link:
 	# zsh
 	ln -sfn ${BASEDIR}/.zshrc ~/.zshrc
+	ln -sfn ${BASEDIR}/.zshenv ~/.zshenv
 	# nvim
 	mkdir -p ~/.config && ln -sfn ${BASEDIR}/.config/nvim/ ~/.config/nvim
 	# git
@@ -22,6 +23,14 @@ link:
 	mkdir -p ~/.config/yazi && ln -sfn ${BASEDIR}/yazi/yazi.toml ~/.config/yazi/yazi.toml
 	mkdir -p ~/.config/btop/ && ln -sfn ${BASEDIR}/.config/btop/btop.conf ~/.config/btop/btop.conf
 
+	# herdr (install is opt-in: make herdr)
+	mkdir -p ~/.config/herdr && ln -sfn ${BASEDIR}/.config/herdr/config.toml ~/.config/herdr/config.toml
+	ln -sfn ${BASEDIR}/.config/herdr/reviewr-keys.txt ~/.config/herdr/reviewr-keys.txt
+	# herdr-plus keeps its config dir across uninstall/upgrade, so linking in is safe
+	mkdir -p ~/.config/herdr/plugins/config/cloudmanic.herdr-plus
+	ln -sfn ${BASEDIR}/.config/herdr/herdr-plus/projects ~/.config/herdr/plugins/config/cloudmanic.herdr-plus/projects
+	ln -sfn ${BASEDIR}/.config/herdr/herdr-plus/worktrees ~/.config/herdr/plugins/config/cloudmanic.herdr-plus/worktrees
+
 	ln -sfn ${BASEDIR}/personal_claude.md ~/.claude/CLAUDE.md
 	ln -sfn ${BASEDIR}/skills/ ~/.claude/skills
 
@@ -34,6 +43,43 @@ tmux:
 	@if [ ! -d ~/.tmux/plugins/tpm ] ; then \
 		git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm ; \
 	fi
+
+# herdr — installed directly from upstream to track latest, and kept out of
+# the `install` / `light` chains so a fresh bootstrap never depends on it.
+# Requires `make link` first so ~/.config/herdr/ exists.
+herdr:
+	curl -fsSL https://herdr.dev/install.sh | sh
+	PATH="$$HOME/.local/bin:$$PATH" herdr plugin install cloudmanic/herdr-plus --yes
+
+WIN_HOME ?= /mnt/c/Users/$(USER)
+HERDR_APP_DIR := $(WIN_HOME)/.config/herdr-app
+
+# herdr desktop app: everything lives in herdr-app/. herdr-core.service and
+# mods/feed/herdr-feed are linked on the Linux side, WSL or native; keys, mods,
+# layouts and themes are copied to the Windows config dir.
+.PHONY: herdr-app herdr-app-linux herdr-app-windows
+herdr-app: herdr-app-linux herdr-app-windows
+
+herdr-app-linux:
+	mkdir -p ~/.config/systemd/user && ln -sfn ${BASEDIR}/herdr-app/herdr-core.service ~/.config/systemd/user/herdr-core.service
+	systemctl --user daemon-reload && systemctl --user enable herdr-core.service
+	# herdr-feed: JSON for the GitHub/Linear panels (needs keyutils, gh, 1Password CLI)
+	mkdir -p ~/.local/bin && ln -sfn ${BASEDIR}/herdr-app/mods/feed/herdr-feed ~/.local/bin/herdr-feed
+
+herdr-app-windows:
+	test -d "$(HERDR_APP_DIR)"
+	cp ${BASEDIR}/herdr-app/keys.json "$(HERDR_APP_DIR)/keys.json"
+	mkdir -p "$(HERDR_APP_DIR)/mods"
+	for mod in ${BASEDIR}/herdr-app/mods/*/; do \
+		[ -d "$$mod" ] || continue; \
+		name=$$(basename "$$mod"); \
+		rm -rf "$(HERDR_APP_DIR)/mods/$$name"; \
+		cp -rL "$$mod" "$(HERDR_APP_DIR)/mods/$$name"; \
+	done
+	mkdir -p "$(HERDR_APP_DIR)/layouts"
+	cp ${BASEDIR}/herdr-app/layouts/*.json "$(HERDR_APP_DIR)/layouts/"
+	mkdir -p "$(HERDR_APP_DIR)/themes"
+	cp ${BASEDIR}/herdr-app/themes/*.json "$(HERDR_APP_DIR)/themes/"
 
 zsh:
 	sh -c "$$(curl -fsSL https://raw.github.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended --keep-zshrc

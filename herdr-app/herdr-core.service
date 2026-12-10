@@ -1,0 +1,11 @@
+[Unit]
+Description=herdr-core
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/zsh -lc '%h/.local/bin/hc server start'
+ExecStop=/bin/zsh -lc '%h/.local/bin/hc server stop'
+
+[Install]
+WantedBy=default.target

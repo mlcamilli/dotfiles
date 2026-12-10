@@ -3,7 +3,6 @@
 
 # Path to your oh-my-zsh installation.
   export ZSH=$HOME/.oh-my-zsh
-  export PATH=$PATH:/snap/bin
 
 # Set name of the theme to load. Optionally, if you set this to "random"
 # it'll load a random theme each time that oh-my-zsh is loaded.
@@ -66,8 +65,6 @@ export EDITOR=nvim
 export SHELL zsh
 
 setopt no_share_history
-# Add local path to path
-export PATH=/usr/local/go/bin:~/.local/bin:$PATH
 
 # You may need to manually set your language environment
 # export LANG=en_US.UTF-8
@@ -143,6 +140,10 @@ if [ "$DOCKER_ENABLED" = "true" ]; then
     fi
 fi
 unsetopt PROMPT_SP
+# UG_CLAUDE_PROVIDER is set in ~/.zshenv.local; without it, claude runs directly.
+if [[ -n $UG_CLAUDE_PROVIDER ]]; then
+  claude() { ug claude --provider "$UG_CLAUDE_PROVIDER" -- --settings "$HOME/.claude/settings.json" "$@"; }
+fi
 
 # # 1Password Secret Injection
 # export GITHUB_TOKEN=$(op read "op://dev/github_pat/credential")
@@ -157,3 +158,6 @@ function y() {
 	[ -n "$cwd" ] && [ "$cwd" != "$PWD" ] && builtin cd -- "$cwd"
 	rm -f -- "$tmp"
 }
+
+# sentry
+fpath=("$HOME/.local/share/zsh/site-functions" $fpath); if [[ -o interactive ]]; then if ! (( $+functions[compdef] )); then autoload -Uz compinit; compinit; fi; autoload -Uz _sentry; compdef _sentry sentry; fi

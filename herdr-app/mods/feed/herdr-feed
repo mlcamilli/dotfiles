@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""herdr-feed: GitHub PRs and Linear issues as JSON for the herdr-app panels.
+
+The herdr-app `github` and `linear` mods run this and only ever see its JSON
+output; no token reaches them.
+
+  herdr-feed gh [--team] [--all]      PRs for every GitHub mode in one call
+  herdr-feed linear                   assigned issues, split into modes
+  herdr-feed unlock [--account A] [--pause]
+                                      1Password -> kernel keyring (12h)
+  herdr-feed lock                     drop the cached Linear key
+  herdr-feed status                   is the Linear key cached, and for how long
+  herdr-feed projects                 herdr-plus projects with their GitHub repo
+  herdr-feed prep-branch DIR BRANCH [--pr N]
+                                      make BRANCH exist locally so the worktree
+                                      dialog checks it out instead of forking HEAD
+
+Secrets:
+- GitHub goes through `gh`, which keeps its own login. This script never
+  reads a GitHub token.
+- The Linear key lives in 1Password (OP_REF). `unlock` reads it once with
+  `op` (`op.exe` in WSL, which talks to the Windows desktop app) and stores it
+  in the kernel user keyring with a fixed 12h timeout. Reads take it from the
+  keyring; it is never written to disk, an env var or stdout.
+
+Standard library only. Every JSON command prints {"ok": true, ...} or
+{"ok": false, "error": "...", "locked"?: true}.
+"""
+
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+
+# Set in ~/.zshenv.local (sourced by ~/.zshenv, so herdr-core and its children
+# inherit them). No org: PRs from every org. No ref: `unlock` explains.
+ORG = os.environ.get("HERDR_FEED_GH_ORG") or None
+OP_REF = os.environ.get("HERDR_FEED_LINEAR_OP_REF")
+# Sign-in address of the 1Password account that holds OP_REF (the desktop app
+# has more than one). `unlock --account X` overrides it.
+OP_ACCOUNT = "my.1password.com"
+KEY_DESC = "herdr-feed:linear"
+KEY_TTL = 12 * 60 * 60  # fixed from unlock; reads don't extend it
+# Possessor: all. Same-uid processes in other sessions (herdr-core under
+# systemd, other terminals): view, read, search. Nobody else.
+KEY_PERM = "0x3f0b0000"
+LINEAR_URL = "https://api.linear.app/graphql"
+# Started statuses that mean "I'm on it"; every other started status is in flight.
+NOW_STATES = {"In Progress"}
+MERGED_DAYS = 7
+PAGE = 50
+PROJECTS_DIR = os.path.expanduser("~/.config/herdr/plugins/config/cloudmanic.herdr-plus/projects")
+
+
+class Fail(Exception):
+    def __init__(self, error, **extra):
+        super().__init__(error)
+        self.extra = {"error": error, **extra}
+
+
+def emit(obj):
+    json.dump(obj, sys.stdout, separators=(",", ":"))
+    sys.stdout.write("\n")
+
+
+def run(argv, timeout=30, **kw):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kw)
+    except FileNotFoundError:
+        raise Fail(f"{argv[0]} is not installed")
+    except subprocess.TimeoutExpired:
+        raise Fail(f"{os.path.basename(argv[0])} timed out after {timeout}s")
+
+
+def first_line(text):
+    return next((l.strip() for l in (text or "").splitlines() if l.strip()), "")
+
+
+# --- GitHub -----------------------------------------------------------------
+
+GH_QUERY = """
+fragment pr on PullRequest {
+  number title url isDraft createdAt updatedAt mergedAt headRefName
+  repository { nameWithOwner }
+  author { login }
+  reviewDecision
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+}
+query($mine: String!, $review: String!, $involved: String!, $merged: String!) {
+  mine: search(query: $mine, type: ISSUE, first: %(page)d) { nodes { ...pr } }
+  review: search(query: $review, type: ISSUE, first: %(page)d) { nodes { ...pr } }
+  involved: search(query: $involved, type: ISSUE, first: %(page)d) { nodes { ...pr } }
+  merged: search(query: $merged, type: ISSUE, first: %(page)d) { nodes { ...pr } }
+}
+""" % {"page": PAGE}
+
+REVIEW = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes", "REVIEW_REQUIRED": "waiting"}
+CI = {"SUCCESS": "success", "FAILURE": "failure", "ERROR": "failure", "PENDING": "pending", "EXPECTED": "pending"}
+
+
+def pr_row(n):
+    commits = (n.get("commits") or {}).get("nodes") or []
+    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}) if commits else {}
+    return {
+        "repo": n["repository"]["nameWithOwner"],
+        "number": n["number"],
+        "title": n["title"],
+        "url": n["url"],
+        "draft": n["isDraft"],
+        "branch": n["headRefName"],
+        "author": (n.get("author") or {}).get("login"),
+        "review": REVIEW.get(n.get("reviewDecision")),
+        "ci": CI.get(rollup.get("state")),
+        "created": n["createdAt"],
+        "updated": n["updatedAt"],
+        "merged": n.get("mergedAt"),
+    }
+
+
+def cmd_gh(args):
+    team, everywhere = "--team" in args, "--all" in args
+    everywhere = everywhere or not ORG
+    scope = "" if everywhere else f" org:{ORG}"
+    since = (datetime.date.today() - datetime.timedelta(days=MERGED_DAYS)).isoformat()
+    requested = "review-requested:@me" if team else "user-review-requested:@me"
+    queries = {
+        "mine": f"is:pr is:open archived:false author:@me{scope}",
+        "review": f"is:pr is:open archived:false {requested}{scope}",
+        "involved": f"is:pr is:open archived:false involves:@me -author:@me{scope}",
+        "merged": f"is:pr is:merged author:@me merged:>={since}{scope}",
+    }
+    argv = ["gh", "api", "graphql", "-f", f"query={GH_QUERY}"]
+    for name, q in queries.items():
+        argv += ["-f", f"{name}={q}"]
+    r = run(argv)
+    if r.returncode != 0:
+        raise Fail(first_line(r.stderr) or "gh api graphql failed")
+    data = json.loads(r.stdout).get("data") or {}
+    modes = {k: [pr_row(n) for n in (data.get(k) or {}).get("nodes") or [] if n] for k in queries}
+    # Involved: conversations you're in that aren't already yours or waiting on you.
+    seen = {p["url"] for k in ("mine", "review") for p in modes[k]}
+    modes["involved"] = [p for p in modes["involved"] if p["url"] not in seen]
+    modes["merged"].sort(key=lambda p: p["merged"] or "", reverse=True)
+    return {"ok": True, "org": None if everywhere else ORG, "team": team, "modes": modes}
+
+
+# --- Linear key: 1Password -> kernel keyring --------------------------------
+
+
+def is_wsl():
+    if os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop"):
+        return True
+    try:
+        with open("/proc/version") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
+def find_op():
+    if not is_wsl():
+        op = shutil.which("op")
+        if not op:
+            raise Fail("1Password CLI (op) is not installed")
+        return op
+    # The Linux op inside WSL can't reach the Windows app; op.exe can.
+    found = shutil.which("op.exe")
+    if found:
+        return found
+    patterns = [
+        "/mnt/c/Users/*/AppData/Local/Microsoft/WinGet/Packages/AgileBits.1Password.CLI*/op.exe",
+        "/mnt/c/Program Files/1Password CLI/op.exe",
+        "/mnt/c/Users/*/AppData/Local/Microsoft/WinGet/Links/op.exe",
+    ]
+    for pattern in patterns:
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[-1]
+    raise Fail("op.exe not found: install the 1Password CLI on Windows (winget install AgileBits.1Password.CLI)")
+
+
+def keyctl(*args, stdin=None):
+    return run(["keyctl", *args], timeout=10, input=stdin)
+
+
+def key_id():
+    r = keyctl("search", "@u", "user", KEY_DESC)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def read_key():
+    kid = key_id()
+    if not kid:
+        return None
+    r = keyctl("pipe", kid)
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def key_left():
+    """Time left on the cached key as /proc/keys shows it ("11h", "42m"), or None."""
+    try:
+        with open("/proc/keys") as f:
+            for line in f:
+                cols = line.split()
+                if len(cols) >= 9 and cols[8].rstrip(":") == KEY_DESC:
+                    return cols[3]
+    except OSError:
+        pass
+    return None
+
+
+def drop_key():
+    kid = key_id()
+    if kid:
+        keyctl("unlink", kid, "@u")
+    return bool(kid)
+
+
+def cmd_unlock(args):
+    if not OP_REF:
+        raise Fail("HERDR_FEED_LINEAR_OP_REF is not set (export it in ~/.zshenv.local)")
+    op = find_op()
+    account = OP_ACCOUNT
+    if "--account" in args:
+        i = args.index("--account")
+        if i + 1 >= len(args):
+            raise Fail("--account needs a value")
+        account = args[i + 1]
+    print(f"Asking 1Password ({account}) for the Linear key (approve the prompt)...", flush=True)
+    r = run([op, "read", "--account", account, "--no-newline", OP_REF], timeout=180)
+    secret = (r.stdout or "").strip()
+    if r.returncode != 0 or not secret:
+        raise Fail(first_line(r.stderr) or "op read returned nothing")
+    drop_key()
+    added = keyctl("padd", "user", KEY_DESC, "@u", stdin=secret)
+    secret = None
+    kid = added.stdout.strip()
+    if added.returncode != 0 or not kid:
+        raise Fail(first_line(added.stderr) or "keyctl padd failed")
+    # Expiry first: the key must never exist without one.
+    for step in (("timeout", kid, str(KEY_TTL)), ("setperm", kid, KEY_PERM)):
+        r = keyctl(*step)
+        if r.returncode != 0:
+            keyctl("unlink", kid, "@u")
+            raise Fail(f"keyctl {step[0]} failed: {first_line(r.stderr)}")
+    print(f"Linear key cached in the kernel keyring for {KEY_TTL // 3600}h. `herdr-feed lock` drops it.")
+
+
+def cmd_lock(_args):
+    print("Linear key dropped." if drop_key() else "No Linear key was cached.")
+
+
+def cmd_status(_args):
+    if not shutil.which("keyctl"):
+        raise Fail("keyctl not found: install keyutils")
+    kid = key_id()
+    return {"ok": True, "locked": not kid, "left": key_left() if kid else None}
+
+
+# --- Linear -----------------------------------------------------------------
+
+LINEAR_QUERY = """
+query {
+  viewer {
+    assignedIssues(first: 250, orderBy: updatedAt,
+                   filter: { state: { type: { in: ["started", "unstarted", "backlog"] } } }) {
+      nodes {
+        identifier title url branchName priority priorityLabel updatedAt dueDate
+        state { name type }
+        project { name }
+        team { key }
+        attachments { nodes { url } }
+      }
+    }
+  }
+}
+"""
+
+PR_URL = re.compile(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)")
+
+
+def issue_row(n):
+    pr = None
+    for a in (n.get("attachments") or {}).get("nodes") or []:
+        m = PR_URL.match(a.get("url") or "")
+        if m:
+            pr = {"url": a["url"], "label": f"{m.group(1).split('/')[1]}#{m.group(2)}"}
+            break
+    return {
+        "id": n["identifier"],
+        "title": n["title"],
+        "url": n["url"],
+        "branch": n.get("branchName"),
+        "priority": n.get("priority") or 0,
+        "priorityLabel": n.get("priorityLabel") if n.get("priority") else None,
+        "updated": n["updatedAt"],
+        "due": n.get("dueDate"),
+        "status": n["state"]["name"],
+        "type": n["state"]["type"],
+        "project": (n.get("project") or {}).get("name"),
+        "team": (n.get("team") or {}).get("key"),
+        "pr": pr,
+    }
+
+
+def cmd_linear(_args):
+    key = read_key()
+    if not key:
+        raise Fail("Linear key isn't cached", locked=True)
+    req = urllib.request.Request(
+        LINEAR_URL,
+        data=json.dumps({"query": LINEAR_QUERY}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": key, "User-Agent": "herdr-feed"},
+    )
+    key = None
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403):
+            raise Fail(f"Linear rejected the key (HTTP {e.code}); run herdr-feed lock, then unlock", locked=True)
+        raise Fail(f"Linear HTTP {e.code}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise Fail(f"Linear unreachable: {getattr(e, 'reason', e)}")
+    if body.get("errors"):
+        raise Fail("Linear: " + "; ".join(e.get("message", "?") for e in body["errors"]))
+    issues = [issue_row(n) for n in body["data"]["viewer"]["assignedIssues"]["nodes"]]
+    modes = {"now": [], "flight": [], "next": [], "backlog": []}
+    for i in issues:
+        if i["type"] == "started":
+            modes["now" if i["status"] in NOW_STATES else "flight"].append(i)
+        elif i["type"] == "unstarted":
+            modes["next"].append(i)
+        else:
+            modes["backlog"].append(i)
+    return {"ok": True, "left": key_left(), "modes": modes}
+
+
+# --- Worktree helpers -------------------------------------------------------
+
+REMOTE = re.compile(r"github\.com[:/]+([^/]+/[^/]+?)(?:\.git)?/?$")
+
+
+def cmd_projects(_args):
+    out = []
+    for path in sorted(glob.glob(os.path.join(PROJECTS_DIR, "*.toml"))):
+        try:
+            with open(path, "rb") as f:
+                p = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        folder = os.path.expanduser(p.get("working_dir") or "")
+        if not folder or not os.path.isdir(folder):
+            continue
+        r = run(["git", "-C", folder, "remote", "get-url", "origin"], timeout=10)
+        m = REMOTE.search(r.stdout.strip()) if r.returncode == 0 else None
+        out.append({"name": p.get("name") or os.path.basename(path)[:-5], "folder": folder, "repo": m.group(1) if m else None})
+    return {"ok": True, "projects": out}
+
+
+def git(folder, *args, timeout=120):
+    return run(["git", "-C", folder, *args], timeout=timeout)
+
+
+def cmd_prep_branch(args):
+    pr = None
+    if "--pr" in args:
+        i = args.index("--pr")
+        if i + 1 >= len(args):
+            raise Fail("--pr needs a number")
+        pr = args[i + 1]
+        args = args[:i] + args[i + 2:]
+        if not pr.isdigit():
+            raise Fail("--pr takes a number")
+    if len(args) != 2:
+        raise Fail("usage: prep-branch DIR BRANCH [--pr N]")
+    folder, branch = args
+    if git(folder, "check-ref-format", "--branch", branch, timeout=10).returncode != 0:
+        raise Fail(f"not a valid branch name: {branch}")
+    if git(folder, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", timeout=10).returncode == 0:
+        return {"ok": True, "branch": branch, "made": False}
+    # Same-repo branch: track origin/<branch>.
+    fetched = git(folder, "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    if fetched.returncode == 0:
+        r = git(folder, "branch", "--track", branch, f"origin/{branch}", timeout=10)
+        if r.returncode != 0:
+            raise Fail(first_line(r.stderr) or "git branch failed")
+        return {"ok": True, "branch": branch, "made": True}
+    # A fork's PR: its head is only reachable through pull/N/head.
+    if pr:
+        r = git(folder, "fetch", "origin", f"pull/{pr}/head:refs/heads/{branch}")
+        if r.returncode != 0:
+            raise Fail(first_line(r.stderr) or "git fetch failed")
+        return {"ok": True, "branch": branch, "made": True}
+    # Not on the remote (a fresh Linear branch): the worktree dialog creates it from HEAD.
+    return {"ok": True, "branch": branch, "made": False}
+
+
+# --- main -------------------------------------------------------------------
+
+JSON_COMMANDS = {"gh": cmd_gh, "linear": cmd_linear, "status": cmd_status, "projects": cmd_projects, "prep-branch": cmd_prep_branch}
+TEXT_COMMANDS = {"unlock": cmd_unlock, "lock": cmd_lock}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    name, args = argv[0], argv[1:]
+    if name in JSON_COMMANDS:
+        try:
+            emit(JSON_COMMANDS[name](args))
+            return 0
+        except Fail as e:
+            emit({"ok": False, **e.extra})
+            return 1
+        except Exception as e:  # keep the panel's contract: always JSON
+            emit({"ok": False, "error": f"{type(e).__name__}: {e}"})
+            return 1
+    if name in TEXT_COMMANDS:
+        code = 0
+        try:
+            TEXT_COMMANDS[name](args)
+        except Fail as e:
+            print(f"herdr-feed {name}: {e.extra['error']}", file=sys.stderr)
+            code = 1
+        if "--pause" in args:
+            try:
+                input("\nPress Enter to close.")
+            except EOFError:
+                pass
+        return code
+    print(f"herdr-feed: unknown command {name!r} (try --help)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
